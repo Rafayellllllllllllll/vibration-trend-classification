@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
-"""Classify a vibration amplitude series and estimate the onset of a change.
+"""Classify a vibration series and estimate when its baseline changed.
 
-Reads UTF-8 JSON from MAKEFUN_INPUT_DIR and writes a UTF-8 JSON line with
-keys label and onset_time to MAKEFUN_OUTPUT_DIR. Standard library only.
+The program reads a UTF-8 JSON object from each ``.in`` file in
+``MAKEFUN_INPUT_DIR`` (default ``/input``). The object has equal-length
+``timestamps`` and ``values`` arrays: elapsed days and positive amplitudes.
+It writes a JSON object with ``label`` and ``onset_time`` to the matching
+``.out`` file in ``MAKEFUN_OUTPUT_DIR`` (default ``/output``).
+
+Labels are ``sustained_rise``, ``step_stable``, ``spike_recovery``,
+``no_change``, and ``insufficient_data``. A change's onset is the midpoint
+between the last baseline-like active reading and the first departed one,
+which may fall in a sampling gap. Python 3.13 standard library only.
 """
 
 from __future__ import annotations
@@ -12,594 +20,321 @@ import math
 import os
 from pathlib import Path
 
-CHANGE_LABELS = ("sustained_rise", "step_stable", "spike_recovery")
-NO_ONSET_LABELS = ("no_change", "insufficient_data")
-
-# Relative rise that counts as a change; smaller moves are negligible drift.
-REL_MIN = 0.15
-# A persistent new level should also clear the early scatter.
-MAD_K = 2.5
-# Low-mode / floor: minimum ratio between adjacent clusters.
-FLOOR_GAP = 2.8
-# Confirmation and insufficient-data rules from the brief.
-MIN_ACTIVE = 15
-MIN_SPAN = 14.0
-PRE_N, PRE_SPAN = 6, 10.0
-POST_N, POST_SPAN = 7, 14.0
-RULE_C_N_LO, RULE_C_N_HI = 2, 5
-RULE_C_HORIZON = 7.0
-# Spike recovery: most of the rise has been given back.
-RECOVER_FRAC = 0.55
-
 
 def _median(xs: list[float]) -> float:
-    n = len(xs)
-    if n == 0:
-        return 0.0
-    ys = sorted(xs)
-    mid = n // 2
-    if n % 2:
-        return ys[mid]
-    return 0.5 * (ys[mid - 1] + ys[mid])
-
-
-def _mad(xs: list[float], med: float | None = None) -> float:
     if not xs:
         return 0.0
-    if med is None:
-        med = _median(xs)
-    return _median([abs(x - med) for x in xs])
+    ordered = sorted(xs)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return float(ordered[mid])
+    return 0.5 * (ordered[mid - 1] + ordered[mid])
 
 
-def _mean(xs: list[float]) -> float:
-    return sum(xs) / len(xs) if xs else 0.0
-
-
-def _robust_level(xs: list[float], rel: float = 0.25) -> float:
-    """Median of the core mass, ignoring brief transients and overshoots."""
+def _mad(xs: list[float], centre: float | None = None) -> float:
     if not xs:
         return 0.0
-    m = _median(xs)
-    if m <= 0:
-        return m
-    core = [x for x in xs if m * (1.0 - rel) <= x <= m * (1.0 + rel)]
-    if len(core) >= max(3, (len(xs) + 1) // 2):
-        return _median(core)
-    return m
+    if centre is None:
+        centre = _median(xs)
+    return _median([abs(x - centre) for x in xs])
 
 
-def _span(ts: list[float]) -> float:
-    return ts[-1] - ts[0] if len(ts) >= 2 else 0.0
-
-
-def _cluster_1d(values: list[float]) -> list[tuple[float, float, list[int]]]:
-    """Split log-amplitudes on the largest relative gaps. Returns (lo, hi, idxs) clusters low to high."""
-    n = len(values)
-    order = sorted(range(n), key=lambda i: values[i])
-    sv = [values[i] for i in order]
-    # Candidate cuts: relative gap above FLOOR_GAP, not at the extreme 1-2 points only
-    cuts: list[int] = []
-    for i in range(1, n):
-        lo, hi = sv[i - 1], sv[i]
-        if lo <= 0:
-            continue
-        if hi / lo >= FLOOR_GAP:
-            cuts.append(i)
-    if not cuts:
-        return [(sv[0], sv[-1], list(range(n)))]
-    # Keep up to two strongest cuts (three clusters max)
-    def gap_score(i: int) -> float:
-        return sv[i] / sv[i - 1] if sv[i - 1] > 0 else 1.0
-
-    cuts = sorted(cuts, key=gap_score, reverse=True)[:2]
-    cuts = sorted(cuts)
-    bounds = [0] + cuts + [n]
-    clusters = []
-    for a, b in zip(bounds, bounds[1:]):
-        idxs = order[a:b]
-        clusters.append((sv[a], sv[b - 1], idxs))
-    return clusters
-
-
-def _floor_threshold(values: list[float]) -> float | None:
-    """Upper edge of a low inactive cluster, or None if there is no floor."""
-    if not values:
-        return None
-    clusters = _cluster_1d(values)
-    if len(clusters) < 2:
-        return None
-    lo_min, lo_max, lo_idxs = clusters[0]
-    hi_min, hi_max, hi_idxs = clusters[1]
-    # Floor should be a real low group, clearly below the next, and not a handful of high outliers
-    # being split off the top (we only consider the lowest cluster).
-    if lo_max <= 0 or hi_min / lo_max < FLOOR_GAP:
-        return None
-    # The low cluster should not span a huge range itself (a full rise would).
-    if lo_min > 0 and lo_max / lo_min > 6.0:
-        return None
-    # Need more than a couple of floor points to call it a mode, unless they are tiny vs the rest.
-    if len(lo_idxs) < 3 and hi_min / lo_max < 8.0:
-        return None
-    # Do not treat a brief high overshoot as evidence if the "high" cluster is tiny and the low
-    # cluster is the main body — that is not a floor. Floor is the LOW cluster only when the
-    # high cluster is a substantial operating mode OR the gap is enormous.
-    if len(hi_idxs) < 5 and len(lo_idxs) > 2 * len(hi_idxs) and hi_min / max(lo_max, 1e-12) < 10.0:
-        return None
-    return lo_max
-
-
-def _kmeans_2(values: list[float]) -> tuple[list[int], list[int]] | None:
-    """Two-means on log amplitudes. Returns (low_idxs, high_idxs) or None."""
-    if len(values) < 10:
-        return None
-    logs = [math.log(v) if v > 0 else -99.0 for v in values]
-    c0, c1 = min(logs), max(logs)
-    if c1 - c0 < 1e-12:
-        return None
-    low: list[int] = []
-    high: list[int] = []
-    for _ in range(25):
-        low, high = [], []
-        for i, x in enumerate(logs):
-            (low if abs(x - c0) <= abs(x - c1) else high).append(i)
-        if not low or not high:
-            return None
-        n0 = sum(logs[i] for i in low) / len(low)
-        n1 = sum(logs[i] for i in high) / len(high)
-        if abs(n0 - c0) + abs(n1 - c1) < 1e-12:
-            c0, c1 = n0, n1
+def _kmeans_2(values: list[float], rounds: int = 40) -> tuple[list[int], tuple[float, float]]:
+    """One-dimensional 2-means with min/max initialisation, median centres."""
+    if len(values) < 2:
+        value = values[0] if values else 0.0
+        return [0] * len(values), (value, value)
+    lo, hi = min(values), max(values)
+    if hi <= lo:
+        return [0] * len(values), (lo, hi)
+    centre_lo, centre_hi = lo, hi
+    labels = [0] * len(values)
+    for _ in range(rounds):
+        for i, value in enumerate(values):
+            labels[i] = 0 if abs(value - centre_lo) <= abs(value - centre_hi) else 1
+        group_lo = [value for value, label in zip(values, labels) if label == 0]
+        group_hi = [value for value, label in zip(values, labels) if label == 1]
+        if not group_lo or not group_hi:
             break
-        c0, c1 = n0, n1
-    if c0 > c1:
-        low, high = high, low
-        c0, c1 = c1, c0
-    return low, high
+        next_lo, next_hi = _median(group_lo), _median(group_hi)
+        if next_lo == centre_lo and next_hi == centre_hi:
+            break
+        centre_lo, centre_hi = next_lo, next_hi
+    if centre_lo > centre_hi:
+        centre_lo, centre_hi = centre_hi, centre_lo
+        labels = [1 - label for label in labels]
+    return labels, (centre_lo, centre_hi)
 
 
-def _recurring_low_mode(ts: list[float], vs: list[float]) -> float | None:
-    """If two operating levels recur in both early and late thirds, drop the lower one.
+def _floor_flags(values: list[float], min_ratio: float = 4.0) -> list[bool]:
+    """Mark recurring low inactive / sensor-floor readings.
 
-    Recurring on/off or high/low machine states are not themselves a trend change.
-    Returns a threshold (keep values above it) or None.
+    A large log-amplitude gap is treated as a floor only when the low and
+    high clusters interleave in time. A one-way jump from a quiet start to
+    a later high regime is a trend change, not a floor.
     """
-    n = len(vs)
-    if n < 20:
-        return None
-    km = _kmeans_2(vs)
-    if km is None:
-        return None
-    lo_idx, hi_idx = km
-    if len(lo_idx) < 5 or len(hi_idx) < 5:
-        return None
-    lo_max = max(vs[i] for i in lo_idx)
-    hi_min = min(vs[i] for i in hi_idx)
-    lo_med = _median([vs[i] for i in lo_idx])
-    hi_med = _median([vs[i] for i in hi_idx])
-    if lo_med <= 0 or hi_med / lo_med < 2.0:
-        return None
-    t0, t1 = ts[0], ts[-1]
-    span = t1 - t0
-    if span <= 0:
-        return None
-    early_cut = t0 + span / 3.0
-    late_cut = t1 - span / 3.0
-    lo_times = [ts[i] for i in lo_idx]
-    hi_times = [ts[i] for i in hi_idx]
-
-    def in_both(times: list[float]) -> bool:
-        return any(t <= early_cut for t in times) and any(t >= late_cut for t in times)
-
-    if in_both(lo_times) and in_both(hi_times):
-        # Keep points strictly above the low cluster.
-        return lo_max
-    return None
+    flags = [False] * len(values)
+    if not values:
+        return flags
+    logs = [math.log(max(value, 1e-12)) for value in values]
+    labels, (centre_lo, centre_hi) = _kmeans_2(logs)
+    if centre_hi <= centre_lo or math.exp(centre_hi - centre_lo) < min_ratio:
+        return flags
+    low_idx = [i for i, label in enumerate(labels) if label == 0]
+    high_idx = [i for i, label in enumerate(labels) if label == 1]
+    if len(low_idx) < 2 or not high_idx:
+        return flags
+    first_high, last_low = min(high_idx), max(low_idx)
+    interleaved = any(i > first_high for i in low_idx) and any(i < last_low for i in high_idx)
+    if not interleaved:
+        return flags
+    for i in low_idx:
+        flags[i] = True
+    return flags
 
 
-def _is_glitch(vs: list[float], i: int) -> bool:
-    """Isolated sensor glitch: one point far from both neighbours."""
-    n = len(vs)
-    if n < 3 or i <= 0 or i >= n - 1:
-        return False
-    a, b, c = vs[i - 1], vs[i], vs[i + 1]
-    if a <= 0 or c <= 0 or b <= 0:
-        return False
-    neigh = math.sqrt(a * c)
-    # Spike up or drop down vs both neighbours, and neighbours agree with each other.
-    if max(a, c) / min(a, c) > 2.5:
-        return False
-    if b > 3.0 * neigh and b > 3.0 * a and b > 3.0 * c:
-        return True
-    if neigh > 3.0 * b and a > 3.0 * b and c > 3.0 * b:
-        return True
-    return False
-
-
-def _active_indices(ts: list[float], vs: list[float]) -> tuple[list[int], list[int]]:
-    """Return (active_including_glitches, active_without_glitches)."""
-    floor = _floor_threshold(vs)
-    rec = _recurring_low_mode(ts, vs)
-    thresh = None
-    if floor is not None and rec is not None:
-        thresh = max(floor, rec)
-    elif floor is not None:
-        thresh = floor
-    elif rec is not None:
-        thresh = rec
-    if thresh is None:
-        active = list(range(len(vs)))
-    else:
-        active = [i for i, v in enumerate(vs) if v > thresh * (1.0 + 1e-12)]
-    # Glitches among the active subsequence
-    if len(active) < 3:
-        return active, list(active)
-    avs = [vs[i] for i in active]
-    keep = []
-    glitch_included = list(active)
-    for j, i in enumerate(active):
-        if _is_glitch(avs, j):
+def _glitch_flags(values: list[float], floor: list[bool]) -> list[bool]:
+    """Mark isolated active-period sensor glitches, kept for rules A and B."""
+    flags = [False] * len(values)
+    active = [i for i in range(len(values)) if not floor[i]]
+    if len(active) < 5:
+        return flags
+    for pos, i in enumerate(active):
+        lo = max(0, pos - 3)
+        hi = min(len(active), pos + 4)
+        neighbours = [values[active[k]] for k in range(lo, hi) if k != pos]
+        if len(neighbours) < 3:
             continue
-        keep.append(i)
-    return glitch_included, keep
+        mid = _median(neighbours)
+        scale = max(_mad(neighbours, mid), 0.05 * mid, 1e-9)
+        if values[i] <= mid + 6.0 * scale or values[i] <= 1.6 * mid:
+            continue
+        left = values[active[pos - 1]] if pos > 0 else mid
+        right = values[active[pos + 1]] if pos + 1 < len(active) else mid
+        if left <= mid + 3 * scale and right <= mid + 3 * scale:
+            flags[i] = True
+    return flags
 
 
-def _linear_fit(ts: list[float], vs: list[float]) -> tuple[float, float]:
-    """Return (slope, intercept) of least-squares line v = slope * t + intercept."""
-    n = len(ts)
-    if n == 0:
+def _robust_level(values: list[float]) -> tuple[float, float]:
+    """Median and MAD of the core mass, dropping far outliers."""
+    if not values:
         return 0.0, 0.0
-    if n == 1:
-        return 0.0, vs[0]
-    mt = _mean(ts)
-    mv = _mean(vs)
-    den = sum((t - mt) ** 2 for t in ts)
-    if den <= 1e-18:
-        return 0.0, mv
-    slope = sum((t - mt) * (v - mv) for t, v in zip(ts, vs)) / den
-    return slope, mv - slope * mt
+    mid = _median(values)
+    scale = max(_mad(values, mid), 0.02 * mid, 1e-15)
+    core = [value for value in values if abs(value - mid) <= 3.0 * scale] or list(values)
+    level = _median(core)
+    return level, _mad(core, level)
 
 
-def _onset_time(ts_all: list[float], ts_act: list[float], dep_index: int) -> float:
-    """Onset is when the baseline first departs; may fall in a gap (midpoint)."""
-    t_dep = ts_act[dep_index]
-    if dep_index <= 0:
-        prev = [t for t in ts_all if t < t_dep]
-        if prev:
-            return 0.5 * (prev[-1] + t_dep)
-        return t_dep
-    t_prev = ts_act[dep_index - 1]
-    return 0.5 * (t_prev + t_dep)
+def _opening_count(times: list[float], values: list[float]) -> int:
+    """Shortest prefix with at least 6 points spanning 10 days, capped at 30."""
+    n = len(times)
+    count = min(n, 6)
+    while count < n and (times[count - 1] - times[0] < 10 or count < 6):
+        count += 1
+    if count > 6 and times[count - 1] - times[0] > 30:
+        while count > 6 and times[count - 1] - times[0] > 30:
+            count -= 1
+    return count
 
 
-def _rule_ab(ts_act_g: list[float]) -> bool:
-    """True if A or B applies (insufficient_data, regardless of shape)."""
-    if len(ts_act_g) < MIN_ACTIVE:
-        return True
-    if _span(ts_act_g) < MIN_SPAN:
-        return True
-    return False
-
-
-def _confirmed(ts_g: list[float], onset: float) -> bool:
-    """Confirmed-change occupancy and span rules (glitches kept as timestamps)."""
-    if len(ts_g) < MIN_ACTIVE or _span(ts_g) < MIN_SPAN:
+def _confirmed(times: list[float], start: int) -> bool:
+    """A change needs 6 pre readings over 10 days and 7 post readings over 14."""
+    n = len(times)
+    if n < 15 or times[-1] - times[0] < 14:
         return False
-    pre = [t for t in ts_g if t < onset]
-    post = [t for t in ts_g if t >= onset]
-    if len(pre) < PRE_N or _span(pre) < PRE_SPAN:
+    if start < 6 or n - start < 7:
         return False
-    if len(post) < POST_N or _span(post) < POST_SPAN:
+    if times[start - 1] - times[0] < 10:
         return False
-    # Ambiguous between C and confirmation: 6 post readings, or post span in [7, 14)
-    if len(post) == 6:
-        return False
-    if 7.0 <= _span(post) < POST_SPAN:
+    if times[-1] - times[start] < 14:
         return False
     return True
 
 
-def _prefix_sums(ts: list[float], vs: list[float]):
-    n = len(vs)
-    T = [0.0] * (n + 1)
-    T2 = [0.0] * (n + 1)
-    V = [0.0] * (n + 1)
-    V2 = [0.0] * (n + 1)
-    TV = [0.0] * (n + 1)
-    for i, (t, v) in enumerate(zip(ts, vs), 1):
-        T[i] = T[i - 1] + t
-        T2[i] = T2[i - 1] + t * t
-        V[i] = V[i - 1] + v
-        V2[i] = V2[i - 1] + v * v
-        TV[i] = TV[i - 1] + t * v
-
-    def const_sse(a: int, b: int) -> float:
-        m = b - a
-        if m <= 0:
-            return 0.0
-        sv = V[b] - V[a]
-        sv2 = V2[b] - V2[a]
-        return sv2 - sv * sv / m
-
-    def mean(a: int, b: int) -> float:
-        m = b - a
-        return (V[b] - V[a]) / m if m else 0.0
-
-    def lin_sse(a: int, b: int) -> float:
-        m = b - a
-        if m <= 1:
-            return const_sse(a, b)
-        st, st2 = T[b] - T[a], T2[b] - T2[a]
-        sv, sv2, stv = V[b] - V[a], V2[b] - V2[a], TV[b] - TV[a]
-        det = st2 * m - st * st
-        if abs(det) < 1e-18:
-            return const_sse(a, b)
-        slope = (stv * m - st * sv) / det
-        intercept = (sv - slope * st) / m
-        return (
-            sv2
-            - 2 * slope * stv
-            - 2 * intercept * sv
-            + slope * slope * st2
-            + 2 * slope * intercept * st
-            + m * intercept * intercept
-        )
-
-    def slope(a: int, b: int) -> float:
-        m = b - a
-        if m <= 1:
-            return 0.0
-        st, st2 = T[b] - T[a], T2[b] - T2[a]
-        sv, stv = V[b] - V[a], TV[b] - TV[a]
-        det = st2 * m - st * st
-        if abs(det) < 1e-18:
-            return 0.0
-        return (stv * m - st * sv) / det
-
-    return const_sse, mean, lin_sse, slope
+def _baseline_cut(level: float, scale: float) -> float:
+    """Upper edge of the opening baseline. A point above this has departed."""
+    return max(level * 1.15, level + 2.5 * scale)
 
 
-def _min_left_index(ts: list[float]) -> int:
-    """First index at which the left side has 6 points spanning 10 days (when possible)."""
-    n = len(ts)
-    k = min(n, PRE_N)
-    while k < n and (ts[k - 1] - ts[0]) < PRE_SPAN:
-        k += 1
-    return min(k, n)
+def _still_rising(post: list[float], level: float) -> bool:
+    """True when the post-onset stretch is still climbing through the end.
 
-
-def _walk_back(ts: list[float], vs: list[float], knot: int, left_level: float) -> int:
-    """From a model knot, walk back to the first point that leaves the early baseline."""
-    cut = left_level * (1.0 + REL_MIN) if left_level > 0 else left_level + 1e-12
-    i = knot
-    while i > 0 and vs[i - 1] > cut:
-        i -= 1
-    # If the knot itself is not above the cut, keep the knot (model start)
-    if vs[i] <= cut and i < knot:
-        i = knot
-    return i
-
-
-def _spike_island(ts: list[float], vs: list[float], left_i: int) -> tuple[int, int, float, float, float] | None:
-    """Find a multi-reading elevated island and later recovery, or None.
-
-    Returns (start, end_exclusive, left_level, mid_level, right_level).
+    A step may begin with a short ramp, so this compares the late window to
+    the middle of the post-onset stretch, not to the first post-onset points.
     """
-    n = len(vs)
-    if n - left_i < POST_N + 2:
-        return None
-    left_level = _robust_level(vs[:left_i])
-    if left_level <= 0:
-        left_level = _median(vs[:left_i])
-    cut = left_level * (1.0 + REL_MIN)
-    # Peak after the baseline window
-    peak = left_i + max(range(n - left_i), key=lambda j: vs[left_i + j])
-    if vs[peak] < cut:
-        return None
-    # Expand while clearly elevated (halfway between baseline and peak, or the cut)
-    mid_floor = max(cut, 0.5 * (left_level + vs[peak]))
-    a = peak
-    while a > left_i and vs[a - 1] >= mid_floor:
-        a -= 1
-    # include the first point that crossed the ordinary cut
-    while a > left_i and vs[a - 1] > cut:
-        a -= 1
-    b = peak + 1
-    while b < n and vs[b] >= mid_floor:
-        b += 1
-    if b - a < 2:
-        return None
-    if (ts[b - 1] - ts[a]) < 1.0:
-        # must be a multi-day elevation
-        return None
-    mid_level = _median(vs[a:b])
-    if mid_level < cut:
-        return None
-    right = vs[b:] if b < n else []
-    if len(right) < 3:
-        # no recovery observed yet — not a classified spike
-        return None
-    right_level = _robust_level(right)
-    rise = mid_level - left_level
-    if rise <= 0:
-        return None
-    recovered = (mid_level - right_level) / rise
-    if recovered < RECOVER_FRAC:
-        return None
-    # Right should be closer to the earlier baseline than to the peak
-    if abs(right_level - left_level) >= abs(right_level - mid_level):
-        return None
-    return a, b, left_level, mid_level, right_level
+    if not post:
+        return False
+    quarter = max(1, len(post) // 4)
+    end_med = _median(post[-quarter:])
+    mid_span = post[quarter : max(quarter + 1, len(post) - quarter)] or post
+    mid_post = _median(mid_span)
+    mid_all = _median(post)
+    if end_med < level * 1.20 or end_med < mid_all * 0.95:
+        return False
+    if end_med < mid_post * 1.15:
+        return False
+    return end_med >= mid_post + max(0.10 * level, 0.08 * max(mid_post, 1e-12))
 
 
-def _find_change(ts: list[float], vs: list[float]) -> tuple[str, int] | None:
-    """Return (label, departure_index) for a clear upward change, else None."""
-    n = len(vs)
-    if n < PRE_N + POST_N:
-        return None
-    left_i = _min_left_index(ts)
-    if left_i >= n - 3:
-        return None
-    const_sse, mean, lin_sse, slope = _prefix_sums(ts, vs)
-    sse0 = const_sse(0, n)
-    if sse0 <= 1e-18:
-        return None
+def _classify_shape(values: list[float], start: int, level: float) -> str:
+    post = values[start:]
+    if not post:
+        return "step_stable"
+    quarter = max(1, len(post) // 4)
+    end_med = _median(post[-quarter:])
+    mid_med = _median(post)
+    peak = sorted(post)[max(0, int(0.9 * (len(post) - 1)))]
+    lift = peak - level
+    if lift > 0 and (peak - end_med) >= 0.45 * lift and end_med <= level + 0.55 * lift:
+        if mid_med >= level * 1.12 or peak >= level * 1.2:
+            return "spike_recovery"
+    if _still_rising(post, level):
+        return "sustained_rise"
+    return "step_stable"
 
-    best_step = None  # (score, k, left, right, sl)
-    best_rise = None
-    # k is the start of the right segment
-    k_lo = left_i
-    k_hi = n - 3
-    for k in range(k_lo, k_hi):
-        # right side should be able to hold a post-onset group eventually; still search
-        # near the end so rule C can see a short tail later.
-        left = mean(0, k)
-        right = mean(k, n)
-        if left <= 0:
+
+def _peak_interval(
+    times: list[float], values: list[float], level: float, cut: float
+) -> tuple[int, int] | None:
+    """Multi-reading, multi-day elevation that later recovers toward the baseline."""
+    n = len(times)
+    best: tuple[float, int, int] | None = None
+    i = 0
+    while i < n:
+        if values[i] < cut:
+            i += 1
             continue
-        rel = right / left - 1.0
-        if rel < REL_MIN:
-            continue
-        sl = slope(k, n)
-        imp_step = (sse0 - (const_sse(0, k) + const_sse(k, n))) / sse0
-        imp_rise = (sse0 - (const_sse(0, k) + lin_sse(k, n))) / sse0
-        rec_s = (imp_step, k, left, right, sl)
-        rec_r = (imp_rise, k, left, right, sl)
-        if best_step is None or rec_s[0] > best_step[0]:
-            best_step = rec_s
-        if best_rise is None or rec_r[0] > best_rise[0]:
-            best_rise = rec_r
-
-    spike = _spike_island(ts, vs, left_i)
-
-    # Prefer a spike when recovery is clear, even if a late mean is a bit high
-    if spike is not None:
-        a, b, left_level, mid_level, right_level = spike
-        # A later persistent higher plateau (a step after a spike) would have
-        # right_level still well above the baseline; then prefer step/rise.
-        if right_level <= left_level * (1.0 + REL_MIN) or (mid_level - right_level) >= RECOVER_FRAC * (mid_level - left_level):
-            # If a step/rise also looks much stronger and the end did not come back, skip
-            end_level = _robust_level(vs[max(a, n - max(3, n // 5)) :])
-            if not (best_step and end_level >= left_level * (1.0 + 1.5 * REL_MIN) and end_level >= 0.8 * mid_level):
-                dep = _walk_back(ts, vs, a, left_level)
-                return "spike_recovery", dep
-
-    # Choose rise vs step by end behaviour and slope, among valid models
-    chosen = None  # (kind, k, left)
-    if best_rise is not None and best_rise[4] > 0 and best_rise[3] >= best_rise[2] * (1.0 + REL_MIN):
-        chosen = ("rise", best_rise[1], best_rise[2], best_rise[3], best_rise[4], best_rise[0])
-    if best_step is not None and best_step[3] >= best_step[2] * (1.0 + REL_MIN):
-        rec = ("step", best_step[1], best_step[2], best_step[3], best_step[4], best_step[0])
-        if chosen is None or rec[5] >= chosen[5] * 0.9:
-            # inspect whether the series is still rising through the end
-            k = rec[1]
-            end_n = max(3, (n - k) // 4)
-            end_med = _median(vs[-end_n:])
-            mid_vs = vs[k + (n - k) // 3 : k + max((n - k) // 3 + 1, 2 * (n - k) // 3)]
-            mid_med = _median(mid_vs) if mid_vs else rec[3]
-            sl = rec[4]
-            rel_slope = sl / max(abs(rec[3]), 1e-12)
-            still_rising = end_med >= mid_med * 1.12 or (rel_slope > 0.004 and end_med >= mid_med * 1.06)
-            if still_rising and best_rise is not None:
-                chosen = ("rise", best_rise[1], best_rise[2], best_rise[3], best_rise[4], best_rise[0])
-            else:
-                chosen = rec
-
-    if chosen is None:
+        j = i
+        while j < n and values[j] >= cut * 0.85:
+            j += 1
+        run = values[i:j]
+        if len(run) >= 3 and (times[j - 1] - times[i] >= 2.0 or len(run) >= 4):
+            peak = max(run)
+            rest = values[j:] if j < n else []
+            if rest and _median(rest) <= level + 0.55 * (peak - level) and _median(rest) < peak * 0.85:
+                score = (peak / max(level, 1e-15)) * (times[j - 1] - times[i])
+                if best is None or score > best[0]:
+                    best = (score, i, j)
+        i = max(j, i + 1)
+    if best is None:
         return None
-    kind, k, left, right, sl, _imp = chosen
-    dep = _walk_back(ts, vs, k, left)
-    if kind == "rise":
-        return "sustained_rise", dep
-    return "step_stable", dep
+    return best[1], best[2]
 
 
-def _looks_like_rule_c(ts_g: list[float], ts_c: list[float], vs_c: list[float], dep: int) -> bool:
-    """Rule C: departure only at the very end, 2-5 elevated clean points, horizon < 7d."""
-    n_tail = len(vs_c) - dep
-    if n_tail < RULE_C_N_LO or n_tail > RULE_C_N_HI:
-        return False
-    t_first = ts_c[dep]
-    pre = [t for t in ts_g if t < t_first]
-    if not pre:
-        return False
-    mid = 0.5 * (pre[-1] + t_first)
-    if ts_g[-1] - mid >= RULE_C_HORIZON:
-        return False
-    # Restart transient / return to an earlier high regime / lone glitch do not trigger C
-    left = _robust_level(vs_c[:dep]) if dep else 0.0
-    tail = vs_c[dep:]
-    tail_med = _median(tail)
-    if dep and max(vs_c[:dep]) >= 0.85 * tail_med and left > 0 and tail_med / left < 1.8:
-        return False
-    if len(tail) >= 2 and tail[-1] < 0.7 * max(tail) and left > 0 and tail[-1] <= left * (1.0 + 0.5 * REL_MIN):
-        return False
-    return True
+def _walk_onset(times: list[float], values: list[float], start: int, cut: float) -> tuple[float, int]:
+    """Walk back to the last baseline-like reading; onset is the midpoint of the gap."""
+    i = max(1, min(start, len(times) - 1))
+    while i > 1 and values[i - 1] > cut:
+        i -= 1
+    return 0.5 * (times[i - 1] + times[i]), i
 
 
-def classify(timestamps: list[float], values: list[float]) -> dict:
-    ts = list(timestamps)
-    vs = list(values)
-    if len(ts) != len(vs) or len(ts) < 1:
+def _tail_jump(times: list[float], values: list[float], after: float) -> tuple[int | None, float]:
+    """Index and ratio of the sharpest jump at or after the late window."""
+    best_i, best_ratio = None, 1.0
+    for i in range(1, len(values)):
+        if times[i] < after - 2:
+            continue
+        previous = _median(values[max(0, i - 5) : i]) or values[i - 1]
+        if previous <= 0:
+            continue
+        ratio = values[i] / previous
+        if ratio > best_ratio:
+            best_i, best_ratio = i, ratio
+    return best_i, best_ratio
+
+
+def classify(timestamps: list[float], values: list[float]) -> dict[str, object]:
+    """Return ``{"label", "onset_time"}`` for one irregularly sampled series."""
+    floor = _floor_flags(values)
+    glitch = _glitch_flags(values, floor)
+    # Rules A and B count active-period glitches and drop inactive floor readings.
+    active_ab = [i for i in range(len(timestamps)) if not floor[i]]
+    active = [i for i in range(len(timestamps)) if not floor[i] and not glitch[i]]
+    times_ab = [timestamps[i] for i in active_ab]
+    times = [timestamps[i] for i in active]
+    series = [values[i] for i in active]
+
+    if len(times_ab) < 15 or len(times_ab) < 2 or times_ab[-1] - times_ab[0] < 14:
         return {"label": "insufficient_data", "onset_time": None}
-
-    act_g, act_c = _active_indices(ts, vs)
-    ts_g = [ts[i] for i in act_g]
-    ts_c = [ts[i] for i in act_c]
-    vs_c = [vs[i] for i in act_c]
-
-    if _rule_ab(ts_g):
-        return {"label": "insufficient_data", "onset_time": None}
-
-    if len(vs_c) < 8:
-        return {"label": "insufficient_data", "onset_time": None}
-
-    found = _find_change(ts_c, vs_c)
-    if found is None:
+    if len(times) < 8:
         return {"label": "no_change", "onset_time": None}
 
-    label, dep = found
-    if _looks_like_rule_c(ts_g, ts_c, vs_c, dep):
-        return {"label": "insufficient_data", "onset_time": None}
+    opening_n = _opening_count(times, series)
+    level, scale = _robust_level(series[:opening_n])
+    cut = _baseline_cut(level, scale)
 
-    onset = _onset_time(ts, ts_c, dep)
-    onset = min(max(onset, ts[0]), ts[-1])
+    tail = max(3, len(series) // 5)
+    end_med = _median(series[-tail:])
+    end_up = end_med >= cut and end_med >= level * 1.15
+    spike = _peak_interval(times, series, level, cut)
 
-    if not _confirmed(ts_g, onset):
+    if not end_up and spike is None:
         return {"label": "no_change", "onset_time": None}
 
-    return {"label": label, "onset_time": float(onset)}
+    if end_up:
+        start = len(times) - 1
+        for i in range(max(1, int(0.6 * len(times))), len(times)):
+            if series[i] > cut:
+                start = i
+                break
+        onset, index = _walk_onset(times, series, start, cut)
+        tail_start = times[-1] - 14.0
+        pre_window = [series[i] for i in range(len(times)) if tail_start - 14.0 <= times[i] <= tail_start]
+        if not pre_window:
+            pre_window = [series[i] for i in range(len(times)) if times[i] <= tail_start]
+        pre_level = _median(pre_window) if pre_window else level
+        total = end_med - level
+        fraction = (pre_level - level) / total if total > 0 else 1.0
+        if fraction < 0.30:
+            jump_at, ratio = _tail_jump(times, series, tail_start)
+            if jump_at is not None and ratio >= 1.8:
+                index = jump_at
+                onset = 0.5 * (times[jump_at - 1] + times[jump_at]) if jump_at > 0 else times[jump_at]
+            if not _confirmed(times, index):
+                return {"label": "insufficient_data", "onset_time": None}
+        if not _confirmed(times, index):
+            mid = 0.5 * (times[index - 1] + times[index]) if index > 0 else times[0]
+            if times[-1] - mid < 14:
+                return {"label": "insufficient_data", "onset_time": None}
+            return {"label": "no_change", "onset_time": None}
+        label = _classify_shape(series, index, level)
+        return {"label": label, "onset_time": round(onset, 4)}
+
+    start, _ = spike
+    onset, index = _walk_onset(times, series, start, cut)
+    if not _confirmed(times, index):
+        mid = 0.5 * (times[index - 1] + times[index]) if index > 0 else times[0]
+        if times[-1] - mid < 14:
+            return {"label": "insufficient_data", "onset_time": None}
+        return {"label": "no_change", "onset_time": None}
+    return {"label": "spike_recovery", "onset_time": round(onset, 4)}
 
 
-def _read_input(path: Path) -> tuple[list[float], list[float]]:
-    raw = path.read_text(encoding="utf-8")
-    if raw and raw[0] == "\ufeff":
-        raw = raw[1:]
-    data = json.loads(raw)
-    ts = data["timestamps"]
-    vs = data["values"]
-    return [float(t) for t in ts], [float(v) for v in vs]
+def _output_dir() -> Path:
+    return Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
 
 
-def _write_output(path: Path, answer: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Strict one-line object, keys in a stable order, null for no onset
-    label = answer["label"]
-    onset = answer["onset_time"]
-    if label in NO_ONSET_LABELS:
-        text = json.dumps({"label": label, "onset_time": None}, separators=(",", ":"))
-    else:
-        text = json.dumps({"label": label, "onset_time": onset}, separators=(",", ":"))
-    path.write_text(text + "\n", encoding="utf-8")
+def _input_dir() -> Path:
+    return Path(os.environ.get("MAKEFUN_INPUT_DIR", "/input"))
 
 
-def main() -> None:
-    input_dir = Path(os.environ.get("MAKEFUN_INPUT_DIR", "/input"))
-    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    files = sorted(input_dir.glob("*.in"))
-    for src in files:
-        ts, vs = _read_input(src)
-        answer = classify(ts, vs)
-        _write_output(output_dir / (src.stem + ".out"), answer)
+def main() -> int:
+    in_dir = _input_dir()
+    out_dir = _output_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = sorted(in_dir.glob("*.in"))
+    if not paths:
+        return 1
+    for path in paths:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        result = classify(payload["timestamps"], payload["values"])
+        text = json.dumps(result, separators=(",", ":")) + "\n"
+        (out_dir / f"{path.stem}.out").write_text(text, encoding="utf-8")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
